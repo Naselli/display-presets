@@ -1,0 +1,28 @@
+{
+  "schema": 2,
+  "id": "pizza_oven",
+  "name": "Pizza Oven",
+  "tagline": "Type faster, turn up the heat.",
+  "description": "A chef tosses dough higher the faster you type, while a 3D pizza turns over a wood fire that climbs with your WPM. A lit sign shows the layer and topping jars the modifiers. Sharp MiP adds Bluetooth lamps and battery levels.",
+  "displays": {
+    "oled_64x128": {
+      "entry": "oled/preset.c",
+      "boards": [
+        "corne_choc_pro",
+        "sofle_choc_pro"
+      ]
+    },
+    "sharp_mip_68x160": {
+      "entry": "sharp_mip/preset.c",
+      "boards": [
+        "corne_choc_pro_bt",
+        "sofle_choc_pro_bt",
+        "piantor_pro_bt"
+      ]
+    }
+  },
+  "author": {
+    "name": "Luca",
+    "github": "https://github.com/Naselli"
+  }
+}

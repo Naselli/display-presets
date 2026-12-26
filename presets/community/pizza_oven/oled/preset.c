@@ -1,0 +1,697 @@
+// Animation: balanced
+/* Pizza Oven for OLED: the night kitchen on 64x128.
+ *
+ * Left:  a chef tosses dough, higher when you type faster. The lit sign shows
+ *        the layer, the jars the modifiers. Last key, locks and WPM below.
+ * Right: a 3D pizza turning over a wood fire that typing speed feeds.
+ *
+ * The drawing is shared with sharp_mip/preset.c. It works on that 68x160 page,
+ * and page_px keeps the rows and columns that fit here.
+ */
+#include "oled_canvas.h"
+
+#define W 68
+#define H 160
+#define LOOP_MS 2400u /* 24 frames, matches the simulator's export */
+#define GROUND 1 /* colours as seen: 1 is dark, 0 is lit */
+#define LINE 0
+#define JOINT 0
+
+/* ---- Page to screen ---- */
+
+static bool page_left;
+
+static void page_px(kso_canvas_t *c, int x, int y, uint8_t dark) {
+    if (page_left && y < 60) {
+        y = y < 42 ? y - 14 : -1; /* the sign moves up, the Bluetooth lamps are not needed */
+    } else {
+        y -= 32;
+    }
+    kso_px(c, x - 2, y, !dark);
+}
+
+static void page_hline(kso_canvas_t *c, int x, int y, int w, uint8_t dark) {
+    for (int i = 0; i < w; i++) page_px(c, x + i, y, dark);
+}
+
+static void page_vline(kso_canvas_t *c, int x, int y, int h, uint8_t dark) {
+    for (int i = 0; i < h; i++) page_px(c, x, y + i, dark);
+}
+
+static void page_fill_rect(kso_canvas_t *c, int x, int y, int w, int h, uint8_t dark) {
+    for (int i = 0; i < h; i++) page_hline(c, x, y + i, w, dark);
+}
+
+static void page_round_rect(kso_canvas_t *c, int x, int y, int w, int h, uint8_t dark) {
+    page_hline(c, x + 1, y, w - 2, dark);
+    page_hline(c, x + 1, y + h - 1, w - 2, dark);
+    page_vline(c, x, y + 1, h - 2, dark);
+    page_vline(c, x + w - 1, y + 1, h - 2, dark);
+}
+
+static void page_fill_round_rect(kso_canvas_t *c, int x, int y, int w, int h, uint8_t dark) {
+    page_hline(c, x + 1, y, w - 2, dark);
+    page_fill_rect(c, x, y + 1, w, h - 2, dark);
+    page_hline(c, x + 1, y + h - 1, w - 2, dark);
+}
+
+/* 5x7 text from the SDK font, k times enlarged */
+static void page_text(kso_canvas_t *c, int x, int y, const char *text, int k, uint8_t dark) {
+    for (; *text; text++, x += 6 * k) {
+        unsigned char u = (unsigned char)*text;
+        const uint8_t *cols = KSO_FONT_5X7[u < 32u || u > 126u ? 0 : u - 32u];
+        for (int i = 0; i < 5 * k; i++) {
+            for (int j = 0; j < 7 * k; j++) {
+                if (cols[i / k] >> (j / k) & 1) page_px(c, x + i, y + j, dark);
+            }
+        }
+    }
+}
+
+/* 3x5 letters used on the jars and labels, one octal digit per row */
+static void page_label(kso_canvas_t *c, int x, int y, const char *text, uint8_t dark) {
+    for (; *text; text++, x += 4) {
+        int bits = 0;
+        switch (*text) {
+            case 'A': bits = 025755; break;
+            case 'C': bits = 074447; break;
+            case 'D': bits = 065556; break;
+            case 'F': bits = 074644; break;
+            case 'G': bits = 074557; break;
+            case 'I': bits = 072227; break;
+            case 'L': bits = 044447; break;
+            case 'M': bits = 057755; break;
+            case 'O': bits = 075557; break;
+            case 'P': bits = 075744; break;
+            case 'R': bits = 065655; break;
+            case 'S': bits = 074717; break;
+            case 'T': bits = 072222; break;
+            case 'U': bits = 055557; break;
+            case 'W': bits = 055775; break;
+            default: break;
+        }
+        for (int i = 0; i < 15; i++) {
+            if (bits >> (14 - i) & 1) page_px(c, x + i % 3, y + i / 3, dark);
+        }
+    }
+}
+
+static int text_width(const char *text) {
+    int n = 0;
+    while (text[n]) n++;
+    return n * 6 - 1;
+}
+
+/* ---- Helpers ---- */
+
+/* Sine: 256 steps per turn, -127..127 */
+static int isin(int a) {
+    static const uint8_t QUARTER[65] = {
+        0, 3, 6, 9, 12, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46, 49,
+        51, 54, 57, 60, 63, 65, 68, 71, 73, 76, 78, 81, 83, 85, 88, 90, 92,
+        94, 96, 98, 100, 102, 104, 106, 107, 109, 111, 112, 113, 115, 116, 117, 118, 120,
+        121, 122, 122, 123, 124, 125, 125, 126, 126, 126, 127, 127, 127, 127};
+    int q = a & 127;
+    int s = QUARTER[q > 64 ? 128 - q : q];
+    return (a & 128) ? -s : s;
+}
+
+/* Distance covered so far when moving `total` steps per loop */
+static int travel(uint32_t now, int total) {
+    return (int)(now % LOOP_MS * (uint32_t)total / LOOP_MS);
+}
+
+/* Ordered dither: tone 0 (paper) .. 16 (solid ink) */
+static uint8_t tone_px(int x, int y, int tone) {
+    static const uint8_t M[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    return tone > M[y & 3][x & 3];
+}
+
+/* Repeatable noise, 0..255 */
+static int noise(int n) {
+    uint32_t v = (uint32_t)n * 2654435761u;
+    v ^= v >> 15;
+    v *= 2246822519u;
+    return (int)(v >> 24);
+}
+
+/* Copy src, ending in ".." when it is longer than max (max <= 11) */
+static int fit(char out[12], const char *src, int max) {
+    int n = 0;
+    while (src[n] && n < max) {
+        out[n] = src[n];
+        n++;
+    }
+    if (src[n]) out[n - 1] = out[n - 2] = '.';
+    out[n] = '\0';
+    return n;
+}
+
+/* ---- Left half: the kitchen ---- */
+
+#define UNIT 8 /* pizza coordinates are in 1/8 pixel */
+#define COUNTER 117
+
+static void ball(kso_canvas_t *fb, int cx, int cy, int rx, int ry, uint8_t on) {
+    for (int dy = -ry; dy <= ry; dy++) {
+        for (int dx = -rx; dx <= rx; dx++) {
+            if (dx * dx * ry * ry + dy * dy * rx * rx <= rx * rx * ry * ry + rx * ry) {
+                page_px(fb, cx + dx, cy + dy, on);
+            }
+        }
+    }
+}
+
+static void limb(kso_canvas_t *fb, int x0, int y0, int x1, int y1, int size, uint8_t on) {
+    int dx = x1 - x0, dy = y1 - y0;
+    int ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy, n = ax > ay ? ax : ay;
+    for (int i = 0; i <= n; i += 2) {
+        page_fill_rect(fb, x0 + (n ? dx * i / n : 0) - size / 2, y0 + (n ? dy * i / n : 0) - size / 2, size,
+                      size, on);
+    }
+}
+
+#define SIGN_X 4
+#define SIGN_BIG 4 /* longest name in big letters */
+
+/* Theatre sign: bulbs chase each other around the layer name */
+static void draw_sign(kso_canvas_t *fb, const kso_state_t *s) {
+    const int left = SIGN_X, wide = W - 2 * SIGN_X - 2; /* path of the bulbs */
+    page_round_rect(fb, left - 1, 15, wide + 4, 25, LINE);
+    int run = travel(s->now_ms, 24) / 2;
+    for (int d = 0; d < 2 * wide + 40; d += 4) { /* 4 pixels apart, clockwise */
+        int x = left, y = 37 - (d - 2 * wide - 20);
+        if (d < wide) {
+            x = left + d, y = 17;
+        } else if (d < wide + 20) {
+            x = left + wide, y = 17 + d - wide;
+        } else if (d < 2 * wide + 20) {
+            x = left + wide - (d - wide - 20), y = 37;
+        }
+        if ((d / 4 + 12 - run) % 3) {
+            page_px(fb, x, y, LINE);
+        } else {
+            page_fill_rect(fb, x, y, 2, 2, LINE);
+        }
+    }
+    char text[12];
+    int n = fit(text, s->layer_name[0] ? s->layer_name : "BASE", 9);
+    if (n <= SIGN_BIG) {
+        page_text(fb, (W - (n * 6 - 1) * 2) / 2, 21, text, 2, LINE);
+    } else {
+        page_text(fb, (W - (n * 6 - 1)) / 2, 23, text, 1, LINE);
+        for (int i = 0; i < 8; i++) {
+            page_fill_rect(fb, 13 + i * 5 + (i > s->layer) * 2, 33, i == s->layer ? 4 : 2, 1, LINE);
+        }
+    }
+}
+
+/* Tiled wall with salami and garlic swinging from hooks */
+static void draw_wall(kso_canvas_t *fb, uint32_t now) {
+    for (int y = 60; y < COUNTER; y++) {
+        for (int x = 0; x < W; x++) {
+            int row = (y - 60) / 8;
+            if (((y - 60) % 8 == 7 && x % 2) || ((x + row % 2 * 6) % 12 == 11 && y % 2)) page_px(fb, x, y, LINE);
+        }
+    }
+    for (int j = 0; j < 27; j++) {
+        int swing = isin(travel(now, 256)) * j / 1100;
+        int left = 6 + swing, right = 61 + isin(travel(now, 256) + 90) * j / 1100;
+        if (j < 6) {
+            page_px(fb, left, 60 + j, LINE);
+            page_px(fb, right, 60 + j, LINE);
+            continue;
+        }
+        int half = j < 8 || j > 24 ? 1 : 3;
+        page_hline(fb, left - half - 1, 60 + j, half * 2 + 3, GROUND);
+        for (int x = -half; x <= half; x++) {
+            page_px(fb, left + x, 60 + j, (j + x + 8) % 5 ? LINE : GROUND); /* tied with string */
+        }
+        int knob = (j - 6) % 7, bulge = knob < 1 || knob > 5 ? 1 : 3; /* garlic */
+        page_hline(fb, right - bulge - 1, 60 + j, bulge * 2 + 3, GROUND);
+        page_hline(fb, right - bulge, 60 + j, bulge * 2 + 1, LINE);
+        if (bulge == 3) page_px(fb, right + 1 - (knob > 3), 60 + j, GROUND);
+    }
+}
+
+/* The dough: a floppy disc in space, spinning as it flies */
+static void draw_dough(kso_canvas_t *fb, int cx, int cy, int spin, int tip, int lean, int r) {
+    for (int pass = 0; pass < 4; pass++) { /* outline below and above, then the dough */
+        int layer = pass < 2 ? pass * 3 : pass - 1, reach = pass < 2 ? r + 1 : r;
+        for (int dy = -reach; dy <= reach; dy++) {
+            for (int dx = -reach; dx <= reach; dx++) {
+                int v = (dy * 127 - dx * lean) / tip;
+                int d2 = dx * dx + v * v;
+                if (d2 > reach * reach) continue;
+                /* the rim flops up and down as it turns */
+                int flop = d2 > r * r / 3 ? isin(spin * 2 + dx * 9 + v * 5) / 90 : 0;
+                int x = cx + dx, y = cy + dy - layer + flop;
+                uint8_t ink = pass < 2;
+                if (pass == 3) {
+                    int a = dx * isin(spin + 64) + v * isin(spin), b = v * isin(spin + 64) - dx * isin(spin);
+                    a /= 127, b /= 127;
+                    /* two curved folds, so the turning shows */
+                    int arm = a < 0 ? -a : a, off = (a < 0 ? -b : b) - arm * arm / 13 + 2;
+                    if (arm > 2 && arm < 12 && off >= 0 && off < 2) ink = 1;
+                }
+                page_px(fb, x, y, ink);
+                page_px(fb, x, y + 1, ink); /* no gaps where the dough stretches */
+            }
+        }
+    }
+}
+
+static void draw_chef(kso_canvas_t *fb, int wpm, uint32_t now) {
+    const int cx = 34;
+    int t = travel(now, 256) % 128; /* two throws per loop: 0..95 in the air, then a push */
+    int high = 5 + (wpm > 108 ? 108 : wpm) / 12; /* stays clear of the lamps */
+    int air = t < 96 ? high * (48 * 48 - (t - 48) * (t - 48)) / (48 * 48) : 0;
+    int dip = t >= 96 ? isin((t - 96) * 4) * 4 / 127 : 0; /* knees and arms load the throw */
+    int hands = t < 14 ? 3 - t / 5 : 0;                   /* follow through */
+    int hy = 88 + dip / 2;
+
+    /* body, apron and scarf */
+    for (int y = hy + 20; y < COUNTER; y++) {
+        int half = 9 + (y - hy - 20) / 3;
+        if (half > 13) half = 13;
+        page_hline(fb, cx - half - 1, y, half * 2 + 3, 1);
+        page_hline(fb, cx - half, y, half * 2 + 1, 0);
+        page_px(fb, cx - 6, y, 1);
+        page_px(fb, cx + 6, y, 1);
+    }
+    page_px(fb, cx, hy + 27, 1);
+    page_px(fb, cx, hy + 31, 1);
+
+    /* arms: both outlines first, then both sleeves */
+    int hand_y = 85 + dip - hands;
+    for (int k = 0; k < 4; k++) {
+        int side = k & 1 ? 1 : -1, size = k < 2 ? 7 : 5;
+        uint8_t ink = k < 2;
+        int elbow_x = cx + side * 19, elbow_y = hy + 16 + dip / 2;
+        if (ink) { /* leave the shirt itself alone */
+            limb(fb, cx + side * 15, hy + 21, elbow_x, elbow_y, size, ink);
+        } else {
+            limb(fb, cx + side * 9, hy + 24, elbow_x, elbow_y, size, ink);
+        }
+        limb(fb, elbow_x, elbow_y, cx + side * 15, hand_y, size - 1, ink);
+        if (!ink) page_hline(fb, cx + side * 16 - 2, hand_y + 4, 5, 1); /* cuff */
+    }
+
+    /* head: ears, face, big moustache, hat */
+    ball(fb, cx - 9, hy + 13, 2, 3, 1);
+    ball(fb, cx + 9, hy + 13, 2, 3, 1);
+    ball(fb, cx, hy + 13, 9, 9, 1);
+    ball(fb, cx - 9, hy + 13, 1, 2, 0);
+    ball(fb, cx + 9, hy + 13, 1, 2, 0);
+    ball(fb, cx, hy + 13, 8, 8, 0);
+    int blink = travel(now, 24) == 17;
+    for (int side = -1; side <= 1; side += 2) { /* eyes follow the dough */
+        page_fill_rect(fb, cx + side * 3 - (side < 0), hy + 10 - (air > 6), 2, blink ? 1 : 3, 1);
+        page_hline(fb, cx + side * 4 - 1, hy + 7 - (air > 6), 3, 1);
+        int curl = air > high / 2;
+        page_fill_rect(fb, side < 0 ? cx - 5 : cx + 1, hy + 15, 5, 2, 1);
+        page_px(fb, cx + side * 6, hy + 14, 1);
+        page_px(fb, cx + side * 7, hy + 13 - curl, 1);
+    }
+    ball(fb, cx, hy + 13, 1, 1, 0);
+    page_hline(fb, cx - 1, hy + 14, 3, 1);
+    if (air > 6) {
+        page_fill_rect(fb, cx - 1, hy + 18, 3, 2, 1); /* oh! */
+    } else {
+        page_hline(fb, cx - 2, hy + 19, 5, 1);
+    }
+    ball(fb, cx - 5, hy - 2, 5, 5, 1);
+    ball(fb, cx + 5, hy - 2, 5, 5, 1);
+    ball(fb, cx, hy - 3, 6, 5, 1);
+    page_fill_rect(fb, cx - 8, hy + 1, 17, 5, 1);
+    ball(fb, cx - 5, hy - 2, 4, 4, 0);
+    ball(fb, cx + 5, hy - 2, 4, 4, 0);
+    ball(fb, cx, hy - 3, 5, 4, 0);
+    page_fill_rect(fb, cx - 7, hy + 1, 15, 4, 0);
+    page_hline(fb, cx - 7, hy + 1, 15, 1);
+    page_vline(fb, cx - 3, hy - 4, 4, 1);
+    page_vline(fb, cx + 3, hy - 4, 4, 1);
+    page_fill_rect(fb, cx - 2, hy + 21, 5, 2, 1); /* scarf */
+
+    int lean = isin(travel(now, 512) + 40) * 24 / 127;
+    draw_dough(fb, cx, 81 + dip - air, travel(now, 512), 46 + air, air > 3 ? lean : lean / 4, 15);
+
+    for (int i = 0; i < 16; i++) { /* flour drifting down */
+        int age = (travel(now, 48) + i * 11) % 48;
+        int x = 14 + noise(i + 3) * 40 / 256 + isin(age * 6 + i * 40) / 60;
+        if (x > 22 && x < 46) x += x < 34 ? -14 : 14;
+        page_px(fb, x, 70 + age, LINE);
+    }
+}
+
+/* Topping jars. Holding a modifier pops the lid and lights the jar. */
+static void draw_jar(kso_canvas_t *fb, int x, const char *name, uint8_t held, uint32_t now) {
+    int lid = held ? 4 + (travel(now, 12) & 1) : 0;
+    page_fill_rect(fb, x - 1, COUNTER - 2, 17, 18, GROUND);
+    page_fill_rect(fb, x + 1, COUNTER - 2 - lid, 13, 4, GROUND);
+    page_fill_rect(fb, x + 5, COUNTER - 4 - lid, 5, 2, GROUND);
+    page_fill_rect(fb, x + 2, COUNTER - 1 - lid, 11, 2, LINE);
+    page_fill_rect(fb, x + 6, COUNTER - 3 - lid, 3, 1, LINE);
+    if (held) {
+        page_fill_round_rect(fb, x, COUNTER + 2, 15, 13, LINE);
+        for (int i = 0; i < 4; i++) { /* toppings jump out */
+            int age = (travel(now, 48) + i * 3) % 12;
+            page_fill_rect(fb, x + 4 + i * 2 + (i - 2) * age / 6, COUNTER + 1 - age * (12 - age) / 12, 2, 1, LINE);
+        }
+    } else {
+        page_round_rect(fb, x, COUNTER + 2, 15, 13, LINE);
+        for (int i = 0; i < 9; i++) {
+            page_px(fb, x + 2 + i * 5 % 11, COUNTER + 11 + (i & 1), LINE);
+        }
+    }
+    page_label(fb, x + 2, COUNTER + 5, name, held ? GROUND : LINE);
+}
+
+static void draw_kitchen(kso_canvas_t *fb, const kso_state_t *s) {
+    page_fill_rect(fb, 0, 14, W, H - 14, GROUND);
+    draw_wall(fb, s->now_ms);
+    draw_sign(fb, s);
+    draw_chef(fb, s->wpm, s->now_ms);
+
+    page_fill_rect(fb, 0, COUNTER, W, H - COUNTER, GROUND);
+    draw_jar(fb, 2, "SFT", s->mods & KSO_MOD_SHIFT ? 1 : 0, s->now_ms);
+    draw_jar(fb, 18, "CTL", s->mods & KSO_MOD_CTRL ? 1 : 0, s->now_ms);
+    draw_jar(fb, 34, "ALT", s->mods & KSO_MOD_ALT ? 1 : 0, s->now_ms);
+    draw_jar(fb, 50, "GUI", s->mods & KSO_MOD_GUI ? 1 : 0, s->now_ms);
+
+    for (int y = 134; y < 142; y++) { /* checked tablecloth */
+        for (int x = 0; x < W; x++) {
+            int a = x / 4 & 1, b = (y - 134) / 4 & 1;
+            page_px(fb, x, y, a && b ? 1 : a || b ? (x + y) & 1 : 0);
+        }
+    }
+    const char *lock = s->locks & KSO_LOCK_CAPS        ? "CAPS"
+                       : s->locks & KSO_LOCK_CAPS_WORD ? "WORD"
+                                                       : "";
+    char key[12], wpm[4] = {0};
+    fit(key, s->last_key, 6);
+    page_text(fb, 3, lock[0] ? 144 : 148, key, 1, LINE);
+    if (lock[0]) {
+        page_fill_rect(fb, 3, 152, 19, 8, LINE);
+        page_label(fb, 5, 154, lock, GROUND);
+    }
+    int n = 0;
+    if (s->wpm >= 100) wpm[n++] = (char)('0' + s->wpm / 100);
+    if (s->wpm >= 10) wpm[n++] = (char)('0' + s->wpm / 10 % 10);
+    wpm[n] = (char)('0' + s->wpm % 10);
+    page_text(fb, W - 3 - text_width(wpm), 144, wpm, 1, LINE);
+    page_label(fb, W - 14, 154, "WPM", LINE);
+}
+
+/* ---- Right half: the oven ---- */
+
+#define PIZZA_X 34
+#define PIZZA_Y 92
+#define OVEN_DROP 16 /* the arch comes down to fit the shorter screen */
+#define RADIUS 31
+#define RIM 25     /* where the crust starts */
+#define DOUGH 6    /* layers below the cheese */
+#define CRUST 3    /* layers the crust rises above it */
+
+typedef struct {
+    int16_t u, v; /* centre on the pizza, in units */
+    uint8_t r;    /* radius in units */
+    uint8_t kind;
+} topping_t;
+
+enum { SALAMI, OLIVE, BASIL, CHAR };
+
+/* One third of the pizza: distance from the middle, direction, size, kind */
+static const uint8_t RECIPE[][4] = {
+    {15, 8, 47, SALAMI}, {17, 51, 42, SALAMI}, {7, 30, 19, OLIVE},  {21, 29, 21, OLIVE},
+    {8, 74, 17, BASIL},  {29, 14, 13, CHAR},   {29, 40, 17, CHAR},  {29, 61, 11, CHAR},
+};
+#define PER_THIRD ((int)(sizeof(RECIPE) / sizeof(RECIPE[0])))
+#define TOPPINGS (PER_THIRD * 3)
+#define CHARS 3
+
+static void place_toppings(topping_t *t, int spin) {
+    for (int i = 0; i < TOPPINGS; i++) {
+        const uint8_t *r = RECIPE[i % PER_THIRD];
+        /* spin and thirds are in 1/3 steps to divide the circle evenly */
+        int a = (r[1] * 3 + i / PER_THIRD * 256 + spin) / 3;
+        t[i].u = (int16_t)(r[0] * UNIT * isin(a + 64) / 127);
+        t[i].v = (int16_t)(r[0] * UNIT * isin(a) / 127);
+        t[i].r = r[2];
+        t[i].kind = r[3];
+    }
+}
+
+typedef struct {
+    int8_t sn[3], cs[3]; /* direction of the three cuts */
+} cuts_t;
+
+/* Cheese, sauce and cuts, seen from above */
+static uint8_t cheese_ink(const cuts_t *cuts, int u, int v, int d2, int x, int y) {
+    const int sauce = (RIM - 2) * UNIT;
+    if (d2 > sauce * sauce) return tone_px(x, y, 12);
+    for (int i = 0; i < 3; i++) {
+        int off = u * cuts->sn[i] - v * cuts->cs[i];
+        if (off > -5 * 127 && off < 5 * 127) return 1;
+    }
+    return tone_px(x, y, 1);
+}
+
+/* Burnt spots on the crust. They are the last CHARS toppings of each third. */
+static uint8_t rim_ink(const topping_t *t, int u, int v, int x, int y) {
+    for (int i = PER_THIRD - CHARS; i < TOPPINGS; i++) {
+        if (i % PER_THIRD == 0) i += PER_THIRD - CHARS;
+        int du = u - t[i].u, dv = v - t[i].v;
+        if (du * du + dv * dv < t[i].r * t[i].r) return tone_px(x, y, 9);
+    }
+    return 0;
+}
+
+/* One layer of a topping. Lower layers are solid and show as its side. */
+static void draw_topping_layer(kso_canvas_t *fb, const topping_t *t, int layer, int cx, int cy, int flat,
+                               int roll) {
+    int tall = t->kind == OLIVE ? 2 : 1;
+    if (t->kind == CHAR || layer > tall) return;
+    int px = cx + t->u / UNIT, py = cy + (t->v * flat + t->u * roll) / (127 * UNIT);
+    int reach = t->r / UNIT + 1;
+    for (int y = py - reach; y <= py + reach; y++) {
+        for (int x = px - reach; x <= px + reach; x++) {
+            int u = (x - cx) * UNIT;
+            int du = u - t->u, dv = ((y - cy) * UNIT * 127 - u * roll) / flat - t->v;
+            int e2 = du * du + dv * dv;
+            if (e2 >= t->r * t->r) continue;
+            uint8_t ink = 1;
+            if (layer == tall && t->kind == SALAMI && e2 <= (t->r - 9) * (t->r - 9)) ink = tone_px(x, y, 8);
+            if (layer == tall && t->kind == OLIVE) ink = e2 > 50;
+            page_px(fb, x, y, ink);
+        }
+    }
+}
+
+/* Drawn as a few surfaces at different heights, far to near: side of the dough,
+ * cheese, inner wall of the crust, toppings, top of the crust. The height
+ * lifts each one on screen, which gives the pizza real depth. */
+static void draw_pizza(kso_canvas_t *fb, uint32_t now) {
+    topping_t t[TOPPINGS];
+    int spin = travel(now, 256);
+    int tilt = 34 + isin(travel(now, 256)) / 14; /* 0 edge-on, 64 from above */
+    int roll = isin(travel(now, 256) + 64) * 30 / 127; /* leans left, then right */
+    int flat = isin(tilt), rise = isin(tilt + 64);
+    int middle = PIZZA_Y + isin(travel(now, 256) + 64) / 60;
+    int lean = RADIUS * (roll < 0 ? -roll : roll) / 127;
+    int half = RADIUS * flat / 127 + lean + 1;
+    int thick = (DOUGH + CRUST) * rise * 6 / 508;
+    int v_step = UNIT * roll * 256 / flat;
+    const int out2 = RADIUS * RADIUS * UNIT * UNIT + UNIT * UNIT, rim2 = RIM * RIM * UNIT * UNIT;
+    place_toppings(t, spin);
+    cuts_t cuts;
+    for (int i = 0; i < 3; i++) { /* three cuts, six slices */
+        cuts.sn[i] = (int8_t)isin((i * 128 + spin + 32) / 3);
+        cuts.cs[i] = (int8_t)isin((i * 128 + spin + 32) / 3 + 64);
+    }
+
+    /* 0 cheese, 1 inner wall, 2 top of the crust */
+    for (int part = 0; part < 3; part++) {
+        int layer = part == 0 ? 0 : part == 1 ? 2 : CRUST;
+        int cx = PIZZA_X + layer * roll / 100, cy = middle - layer * rise * 6 / 508;
+        for (int i = 0; part == 2 && i < TOPPINGS; i++) {
+            for (int up = 1; up <= 2; up++) {
+                draw_topping_layer(fb, &t[i], up, PIZZA_X, middle - up * rise * 6 / 508, flat, roll);
+            }
+        }
+        for (int dy = -half; dy <= (part == 1 ? lean : half); dy++) {
+            int v_row = dy * UNIT * 127 * 256 / flat;
+            for (int dx = -RADIUS; dx <= RADIUS; dx++) {
+                int u = dx * UNIT, v = (v_row - dx * v_step) / 256;
+                int d2 = u * u + v * v;
+                if (d2 >= out2 || (d2 > rim2) == (part == 0)) continue;
+                int x = cx + dx, y = cy + dy;
+                if (part == 0) {
+                    page_px(fb, x, y, cheese_ink(&cuts, u, v, d2, x, y));
+                } else if (part == 1) {
+                    page_px(fb, x, y, tone_px(x, y, 5));
+                    page_px(fb, x, y + 1, tone_px(x, y + 1, 5));
+                    page_px(fb, x, y + 2, tone_px(x, y + 2, 5));
+                } else {
+                    page_px(fb, x, y, d2 > out2 - 3 * RADIUS * UNIT * UNIT ? tone_px(x, y, 3) : rim_ink(t, u, v, x, y));
+                }
+            }
+        }
+        if (part < 2) continue;
+        for (int dx = -RADIUS; dx <= RADIUS; dx++) { /* the side hangs from the near edge */
+            int dy = half, u = dx * UNIT;
+            while (dy > -half) {
+                int v = (dy * UNIT * 127 - u * roll) / flat;
+                if (u * u + v * v < out2) break;
+                dy--;
+            }
+            for (int k = 1; k <= thick; k++) {
+                int x = cx + dx, y = cy + dy + k;
+                page_px(fb, x, y, k == thick || tone_px(x, y, 4 + k * 6 / thick));
+            }
+        }
+    }
+}
+
+static void draw_bricks(kso_canvas_t *fb) {
+    page_fill_rect(fb, 0, 16, W, H - 16, 1);
+    for (int y = 32; y < 66 + OVEN_DROP; y++) {
+        for (int x = 0; x < W; x++) {
+            int dx = x - PIZZA_X, dy = y - 60 - OVEN_DROP, d2 = dx * dx + dy * dy;
+            if (d2 > 41 * 41) {
+                int row = (y - 17) / 5;
+                uint8_t mortar = (y - 17) % 5 == 4 || (x + row % 2 * 5) % 10 == 9;
+                uint8_t shade = noise(row * 9 + (x + row % 2 * 5) / 10) > 170 && ((x + y) & 1);
+                page_px(fb, x, y, (mortar || shade) ? JOINT : !JOINT);
+            } else if (d2 > 34 * 34) { /* arch of standing bricks */
+                int joint = (dx * 40 / (dy ? (dy < 0 ? -dy : dy) + 8 : 8)) % 8;
+                page_px(fb, x, y, d2 > 39 * 39 || joint == 0 || dy > -2);
+            }
+        }
+    }
+}
+
+/* Clouds of smoke swell as they rise, drift aside and thin out */
+static void draw_smoke(kso_canvas_t *fb, uint32_t now) {
+    static const int8_t LUMPS[3][3] = {{0, 0, 0}, {-1, 1, 1}, {1, 1, 1}}; /* side, down, smaller */
+    for (int i = 0; i < 6; i++) {
+        int age = (travel(now, 48) + i * 8) % 48;
+        int r = 2 + age / 10;
+        int x = 20 + i % 3 * 14 + isin(age * 3 + i * 85) * (4 + age / 6) / 127;
+        int y = 60 + OVEN_DROP - age * 3 / 4;
+        int thin = 1 + age * 14 / 48;
+        for (int k = 0; k < 3; k++) {
+            int lr = r - LUMPS[k][2], lx = x + LUMPS[k][0] * r, ly = y + LUMPS[k][1] * r / 2;
+            for (int dy = -lr; dy <= lr; dy++) {
+                for (int dx = -lr; dx <= lr; dx++) {
+                    int px = lx + dx, py = ly + dy;
+                    int ax = px - PIZZA_X, ay = py - 60 - OVEN_DROP;
+                    if (dx * dx + dy * dy >= lr * lr + lr) continue;
+                    if (ax * ax + ay * ay > 33 * 33) continue; /* stay inside the oven */
+                    if (!tone_px(px, py, thin + dy)) page_px(fb, px, py, 0);
+                }
+            }
+        }
+    }
+}
+
+/* Adds one row of smooth noise to sum. Cells are cw by ch pixels, squeezed
+ * sideways by zoom / 16. The pattern repeats after `rows` cells, so scrolling
+ * rows * ch per loop is seamless. */
+static void add_noise(int16_t sum[W], int y, int sway, int zoom, int cw, int ch, int rows,
+                      int seed, int weight) {
+    int row = y / ch, fy = y % ch * 64 / ch;
+    int up = row % rows * 37 + seed, down = (row + 1) % rows * 37 + seed;
+    uint8_t ease[16]; /* smooth step across one cell */
+    fy = fy * fy * (192 - 2 * fy) / 4096;
+    for (int i = 0; i < 16; i++) ease[i] = (uint8_t)(i * i * (48 - 2 * i) / 64);
+    int step = 256 * zoom / cw; /* 4096 units per cell, centred on the screen */
+    int at = 16 * 4096 + (sway - W / 2) * step;
+    int cell = -1, left = 0, right = 0;
+    for (int x = 0; x < W; x++, at += step) {
+        int c = at >> 12;
+        if (c != cell) {
+            cell = c;
+            left = noise(up + c) * (64 - fy) + noise(down + c) * fy;
+            right = noise(up + c + 1) * (64 - fy) + noise(down + c + 1) * fy;
+        }
+        sum[x] = (int16_t)(sum[x] + (left * 64 + (right - left) * ease[at >> 8 & 15]) / 256 * weight / 256);
+    }
+}
+
+/* Rising heat: noise streams upwards and must be stronger to glow higher up, so
+ * flames lick, split and tear loose by themselves. The whole pattern is scaled
+ * to `tall`, so a small fire has small flames instead of clipped big ones. */
+static void draw_flames(kso_canvas_t *fb, int base, int tall, int span, int zoom, int seed, uint8_t front,
+                        uint32_t now) {
+    for (int row = 0; row * span / tall < span * 3 / 2; row++) {
+        int h = row * span / tall; /* height within a full-size flame */
+        int16_t heat[W] = {0};
+        int y = base - row;
+        int sway = isin(h * 5 - travel(now, 256)) * row / 1500; /* bends more towards the top */
+        add_noise(heat, h * 5 / 8 + 160 - travel(now, 80), sway, zoom, 10, 20, 4, seed, 11);
+        add_noise(heat, h + 200 - travel(now, 100), sway, zoom, 5, 10, 10, seed + 500, 5);
+        int cool = 122 - h * 185 / span;
+        if (h > span) cool -= (h - span) * 300 / span; /* always burns out in time */
+        for (int x = 0; x < W; x++) {
+            int off = x - W / 2;
+            int hearth = 25 - off * off / 46; /* hottest in the middle */
+            int glow = (heat[x] - 124) * 2 + cool + hearth;
+            if (front) {
+                if (glow > 100) page_px(fb, x, y, glow < 124);
+            } else if (glow > 58) {
+                int tone = glow > 190 ? 6 : glow > 92 ? 0 : 10; /* heart, body, fringe */
+                page_px(fb, x, y, tone_px(x, y, tone));
+            }
+        }
+    }
+}
+
+static void draw_log(kso_canvas_t *fb, int x0, int y0, int x1, int y1) {
+    int n = x1 > x0 ? x1 - x0 : x0 - x1, dir = x1 > x0 ? 1 : -1;
+    for (int i = 0; i <= n; i++) {
+        int x = x0 + dir * i, y = y0 + (y1 - y0) * i / n;
+        page_vline(fb, x, y - 5, 11, 1);
+        if (i % 14 < 9) page_px(fb, x, y - 2, 0); /* split along the grain */
+        if ((i + 7) % 14 < 5) page_px(fb, x, y + 2, 0);
+    }
+    for (int dy = -5; dy <= 5; dy++) { /* sawn end with a year ring */
+        for (int dx = -5; dx <= 5; dx++) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 < 30) page_px(fb, x0 + dx, y0 + dy, d2 >= 20 || (d2 >= 5 && d2 < 10));
+        }
+    }
+}
+
+/* Flames behind the logs, then small ones licking around the wood */
+static void draw_fire(kso_canvas_t *fb, int wpm, uint32_t now) {
+    int fuel = wpm > 120 ? 120 : wpm;
+    int heat = 18 + fuel * 40 / 120;
+    int zoom = 30 - fuel / 12; /* a low fire has narrower flames too */
+    draw_flames(fb, 154, heat, 60, zoom, 2300, 0, now);
+    draw_log(fb, 60, 154, 24, 148);
+    draw_log(fb, 7, 154, 48, 151);
+    for (int x = 0; x < W; x++) { /* embers under the wood */
+        int ember = noise(x / 2) + isin(travel(now, 256) + noise(x / 3)) / 2;
+        page_vline(fb, x, 158, 2, ember < 130);
+    }
+    draw_flames(fb, 159, 6 + heat / 7, 18, zoom + 4, 900, 1, now);
+    for (int i = 0; i < 8; i++) { /* sparks */
+        int age = (travel(now, 24) + i * 7) % 24;
+        int x = noise(i + 12) * W / 256 + isin(age * 11 + i * 50) / 30;
+        int y = 140 - heat / 2 - age * (3 + i % 3) / 2;
+        if (y > 112) page_px(fb, x, y, 0);
+    }
+}
+
+void kso_preset_render(kso_canvas_t *canvas, const kso_state_t *s) {
+    page_left = s->is_left;
+    if (s->is_left) {
+        draw_kitchen(canvas, s);
+        return;
+    }
+    draw_bricks(canvas);
+    draw_smoke(canvas, s->now_ms);
+    draw_fire(canvas, s->wpm, s->now_ms);
+    draw_pizza(canvas, s->now_ms);
+}
