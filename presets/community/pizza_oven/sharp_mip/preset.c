@@ -18,7 +18,7 @@
 
 /* Colours: 1 is dark, 0 is light. The kitchen is always dark. In the light
  * version the status bars and bricks are bright; pizza_oven_dark builds this file
- * with PIZZA_DARK to darken those too. Both are drawn for Studio's light setting,
+ * with PIZZA_DARK to darken those too, with larger text and icons on the jars. Both are drawn for Studio's light setting,
  * because its dark setting swaps every pixel and would show a negative. */
 #ifndef PIZZA_DARK
 #define PIZZA_DARK 0
@@ -72,7 +72,11 @@ static void draw_header(uint8_t *fb, uint8_t level, uint8_t charging) {
     char text[6] = "--";
     if (level <= 100u) ksm_format_u8(text, level, "%");
     ksm_icon_battery(fb, 3, 3, level, charging);
-    ksm_text3x5(fb, 24, 5, text, 1);
+    if (PIZZA_DARK) {
+        ksm_text5x7(fb, 23, 4, text, 1);
+    } else {
+        ksm_text3x5(fb, 24, 5, text, 1);
+    }
 }
 
 /* Copy src, ending in ".." when it is longer than max (max <= 11) */
@@ -85,6 +89,36 @@ static int fit(char out[12], const char *src, int max) {
     if (src[n]) out[n - 1] = out[n - 2] = '.';
     out[n] = '\0';
     return n;
+}
+
+/* 5x7 text at double size */
+static void big_text(uint8_t *fb, int x, int y, const char *text, uint8_t ink) {
+    for (; *text; text++, x += 12) {
+        const uint8_t *g = ksm_font5x7(*text);
+        for (int i = 0; i < 10; i++) {
+            for (int j = 0; j < 14; j++) {
+                if (g[i / 2] >> (j / 2) & 1) ksm_px(fb, x + i, y + j, ink);
+            }
+        }
+    }
+}
+
+/* Centred in a 14 pixel high row: double size up to 5 characters, else bold.
+ * Returns whether it had to fall back to bold. */
+static uint8_t readable_text(uint8_t *fb, int y, const char *src, uint8_t ink) {
+    char text[12];
+    int n = fit(text, src, 8);
+    if (n <= 5) {
+        big_text(fb, (W - (n * 12 - 2)) / 2, y, text, ink);
+        return 0;
+    }
+    int x = (W - (n * 7 - 1)) / 2;
+    for (int i = 0; i < n; i++, x += 7) {
+        const char letter[2] = {text[i], '\0'};
+        ksm_text5x7(fb, x, y + 2, letter, ink);
+        ksm_text5x7(fb, x + 1, y + 2, letter, ink);
+    }
+    return 1;
 }
 
 /* Centred 5x7 text, doubled when it fits */
@@ -165,16 +199,22 @@ static void draw_sign(uint8_t *fb, const ksm_state_t *s) {
             ksm_fill_rect(fb, x, y, 2, 2, LINE);
         }
     }
-    char text[12];
     const char *name = s->layer_name[0] ? s->layer_name : "BASE";
-    int n = fit(text, name, 9);
-    if (n <= SIGN_BIG) {
-        draw_title(fb, 21, name, LINE);
+    uint8_t small = 0;
+    if (PIZZA_DARK) {
+        small = readable_text(fb, 21, name, LINE);
     } else {
-        ksm_text5x7(fb, (W - (n * 6 - 1)) / 2, 23, text, LINE);
-        for (int i = 0; i < 8; i++) {
-            ksm_fill_rect(fb, 13 + i * 5 + (i > s->layer) * 2, 33, i == s->layer ? 4 : 2, 1, LINE);
+        char text[12];
+        int n = fit(text, name, 9);
+        small = n > SIGN_BIG;
+        if (small) {
+            ksm_text5x7(fb, (W - (n * 6 - 1)) / 2, 23, text, LINE);
+        } else {
+            draw_title(fb, 21, name, LINE);
         }
+    }
+    for (int i = 0; small && i < 8; i++) {
+        ksm_fill_rect(fb, 13 + i * 5 + (i > s->layer) * 2, 33, i == s->layer ? 4 : 2, 1, LINE);
     }
 }
 
@@ -190,17 +230,23 @@ static void draw_lamps(uint8_t *fb, const ksm_state_t *s) {
             ball(fb, cx, cy - 3, 1, 2, LINE);
             continue;
         }
+        const int rim = PIZZA_DARK ? 42 : 30, ring = PIZZA_DARK ? 30 : 20; /* squared radii */
         for (int dy = -6; dy <= 6; dy++) {
             for (int dx = -6; dx <= 6; dx++) {
                 int d2 = dx * dx + dy * dy;
-                if (d2 >= 30) continue;
-                uint8_t lit = selected || (d2 >= 20 && (connected || ((dx + dy) & 1)));
-                if (selected && !connected && d2 >= 13 && d2 < 20) lit = 0; /* out of reach */
+                if (d2 >= rim) continue;
+                uint8_t lit = selected || (d2 >= ring && (connected || ((dx + dy) & 1)));
+                if (selected && !connected && d2 >= ring - 7 && d2 < ring) lit = 0; /* out of reach */
                 ksm_px(fb, cx + dx, cy + dy, lit ? LINE : GROUND);
             }
         }
-        ksm_glyph3x5(fb, cx - 1, cy - 2, (char)('1' + i), selected ? GROUND : LINE);
-        for (int k = 0; selected && k < 8; k++) { /* rays */
+        if (PIZZA_DARK) {
+            const char digit[2] = {(char)('1' + i), '\0'};
+            ksm_text5x7(fb, cx - 2, cy - 3, digit, selected ? GROUND : LINE);
+        } else {
+            ksm_glyph3x5(fb, cx - 1, cy - 2, (char)('1' + i), selected ? GROUND : LINE);
+        }
+        for (int k = 0; !PIZZA_DARK && selected && k < 8; k++) { /* rays */
             int a = k * 32 + 16, far = 8 + ((travel(s->now_ms, 8) + k) & 1);
             ksm_px(fb, cx + far * isin(a + 64) / 127, cy + far * isin(a) / 127, LINE);
         }
@@ -345,8 +391,18 @@ static void draw_chef(uint8_t *fb, int wpm, uint32_t now) {
     }
 }
 
+/* The 9x9 modifier icons of Keebart Horizon, so they match the official preset.
+ * Bit 8 is the left column. */
+static const uint16_t MOD_ICONS[4][9] = {
+    {0x010, 0x038, 0x06c, 0x0c6, 0x183, 0x1ef, 0x028, 0x028, 0x038}, /* shift */
+    {0x000, 0x010, 0x038, 0x06c, 0x0c6, 0x183, 0x101, 0x000, 0x000}, /* ctrl */
+    {0x000, 0x1c1, 0x060, 0x030, 0x018, 0x00c, 0x007, 0x000, 0x000}, /* alt */
+    {0x0c6, 0x129, 0x0fe, 0x028, 0x028, 0x028, 0x0fe, 0x129, 0x0c6}, /* gui */
+};
+
 /* Topping jars. Holding a modifier pops the lid and lights the jar. */
-static void draw_jar(uint8_t *fb, int x, const char *name, uint8_t held, uint32_t now) {
+static void draw_jar(uint8_t *fb, int x, const char *name, const uint16_t icon[9], uint8_t held,
+                     uint32_t now) {
     int lid = held ? 4 + (travel(now, 12) & 1) : 0;
     ksm_fill_rect(fb, x - 1, COUNTER - 2, 17, 18, GROUND);
     ksm_fill_rect(fb, x + 1, COUNTER - 2 - lid, 13, 4, GROUND);
@@ -361,31 +417,22 @@ static void draw_jar(uint8_t *fb, int x, const char *name, uint8_t held, uint32_
         }
     } else {
         ksm_round_rect(fb, x, COUNTER + 2, 15, 13, LINE);
-        for (int i = 0; i < 9; i++) {
+        for (int i = 0; !PIZZA_DARK && i < 9; i++) {
             ksm_px(fb, x + 2 + i * 5 % 11, COUNTER + 11 + (i & 1), LINE);
         }
     }
-    ksm_text3x5(fb, x + 2, COUNTER + 5, name, held ? GROUND : LINE);
+    if (!PIZZA_DARK) {
+        ksm_text3x5(fb, x + 2, COUNTER + 5, name, held ? GROUND : LINE);
+        return;
+    }
+    for (int j = 0; j < 9; j++) {
+        for (int i = 0; i < 9; i++) {
+            if (icon[j] >> (8 - i) & 1) ksm_px(fb, x + 3 + i, COUNTER + 4 + j, held ? GROUND : LINE);
+        }
+    }
 }
 
-void ksm_preset_render_left(uint8_t fb[KSM_FB_BYTES], const ksm_state_t *s) {
-    ksm_clear(fb);
-    draw_header(fb, s->central_battery, s->central_charging);
-    draw_output(fb, s);
-    if (PIZZA_DARK) swap_rows(fb, 0, 14);
-    ksm_fill_rect(fb, 0, 14, W, H - 14, GROUND);
-
-    draw_wall(fb, s->now_ms);
-    draw_sign(fb, s);
-    draw_chef(fb, s->wpm, s->now_ms);
-    draw_lamps(fb, s);
-
-    ksm_fill_rect(fb, 0, COUNTER, W, H - COUNTER, GROUND);
-    draw_jar(fb, 1, "SFT", s->mods & KSM_MOD_SHIFT ? 1 : 0, s->now_ms);
-    draw_jar(fb, 18, "CTL", s->mods & KSM_MOD_CTRL ? 1 : 0, s->now_ms);
-    draw_jar(fb, 35, "ALT", s->mods & KSM_MOD_ALT ? 1 : 0, s->now_ms);
-    draw_jar(fb, 52, "GUI", s->mods & KSM_MOD_GUI ? 1 : 0, s->now_ms);
-
+static void draw_counter(uint8_t *fb, const ksm_state_t *s) {
     /* checked tablecloth, then last key and typing speed */
     ksm_fill_rect(fb, 0, 133, W, H - 133, 0);
     for (int y = 134; y < 142; y++) {
@@ -409,7 +456,51 @@ void ksm_preset_render_left(uint8_t fb[KSM_FB_BYTES], const ksm_state_t *s) {
     ksm_format_u8(wpm, s->wpm, 0);
     ksm_text5x7(fb, W - 1 - ksm_text5x7_width(wpm), 144, wpm, 1);
     ksm_text3x5(fb, W - 12, 154, "WPM", 1);
-    if (PIZZA_DARK) swap_rows(fb, 143, H);
+}
+
+/* Larger version: last key across the whole width, locks and speed below */
+static void draw_big_counter(uint8_t *fb, const ksm_state_t *s) {
+    for (int x = 0; x < W; x++) ksm_px(fb, x, 133 + (x / 2 & 1), LINE);
+    readable_text(fb, 136, s->last_key, LINE);
+
+    char wpm[6];
+    ksm_format_u8(wpm, s->wpm, 0);
+    int wide = ksm_text5x7_width(wpm) + 21; /* number, gap, WPM */
+    const char *lock = s->locks & KSM_LOCK_CAPS        ? "CAPS"
+                       : s->locks & KSM_LOCK_CAPS_WORD ? "WORD"
+                                                       : "";
+    int x = lock[0] ? W - 1 - wide : (W - wide) / 2;
+    ksm_text5x7(fb, x, 152, wpm, LINE);
+    ksm_text5x7(fb, x + wide - 17, 152, "WPM", LINE);
+    if (lock[0]) {
+        ksm_fill_rect(fb, 0, 151, 26, 9, LINE);
+        ksm_text5x7(fb, 1, 152, lock, GROUND);
+    }
+}
+
+void ksm_preset_render_left(uint8_t fb[KSM_FB_BYTES], const ksm_state_t *s) {
+    ksm_clear(fb);
+    draw_header(fb, s->central_battery, s->central_charging);
+    draw_output(fb, s);
+    if (PIZZA_DARK) swap_rows(fb, 0, 14);
+    ksm_fill_rect(fb, 0, 14, W, H - 14, GROUND);
+
+    draw_wall(fb, s->now_ms);
+    draw_sign(fb, s);
+    draw_chef(fb, s->wpm, s->now_ms);
+    draw_lamps(fb, s);
+
+    ksm_fill_rect(fb, 0, COUNTER, W, H - COUNTER, GROUND);
+    draw_jar(fb, 1, "SFT", MOD_ICONS[0], s->mods & KSM_MOD_SHIFT ? 1 : 0, s->now_ms);
+    draw_jar(fb, 18, "CTL", MOD_ICONS[1], s->mods & KSM_MOD_CTRL ? 1 : 0, s->now_ms);
+    draw_jar(fb, 35, "ALT", MOD_ICONS[2], s->mods & KSM_MOD_ALT ? 1 : 0, s->now_ms);
+    draw_jar(fb, 52, "GUI", MOD_ICONS[3], s->mods & KSM_MOD_GUI ? 1 : 0, s->now_ms);
+
+    if (PIZZA_DARK) {
+        draw_big_counter(fb, s);
+    } else {
+        draw_counter(fb, s);
+    }
 }
 
 /* ---- Right half: the oven ---- */
@@ -712,8 +803,14 @@ void ksm_preset_render_right(uint8_t fb[KSM_FB_BYTES], const ksm_state_t *s) {
     }
     draw_pizza(fb, s->now_ms);
     if (!s->peripheral_connected) {
-        ksm_fill_round_rect(fb, 7, 120, 54, 17, 0);
-        ksm_text5x7_centered(fb, 125, "NO LINK", 1);
+        if (PIZZA_DARK) {
+            ksm_fill_round_rect(fb, 7, 108, 54, 36, 0);
+            big_text(fb, 23, 111, "NO", 1);
+            big_text(fb, 11, 127, "LINK", 1);
+        } else {
+            ksm_fill_round_rect(fb, 7, 120, 54, 17, 0);
+            ksm_text5x7_centered(fb, 125, "NO LINK", 1);
+        }
     }
     if (PIZZA_DARK) swap_rows(fb, 0, 16);
 }
